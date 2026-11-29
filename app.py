@@ -6,21 +6,13 @@ Usage:
 """
 
 import sys
-import tempfile
 from pathlib import Path
 import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from retriever import HybridRetriever
-from utils import load_json, EVAL_DIR, token_count
-from parsers import parse_file
-from chunker import chunk
-from contextual_enrichment import enrich_chunks
-from vector_store import QdrantVectorStore
-from sentence_transformers import SentenceTransformer
-from rank_bm25 import BM25Okapi
-import copy
+from utils import load_json, EVAL_DIR
 
 st.set_page_config(
     page_title="HY.N.RE.E — Narrative Retrieval Engine",
@@ -28,17 +20,36 @@ st.set_page_config(
     layout="wide"
 )
 
-# Initialize session state for custom uploaded novels
-if "custom_novels" not in st.session_state:
-    st.session_state["custom_novels"] = {}  # title -> {strategy -> list[dict]}
-if "custom_bm25" not in st.session_state:
-    st.session_state["custom_bm25"] = {}    # title -> {strategy -> BM25Okapi}
+# ── Cached Model Singletons & Retriever Factory ──────────────────────────────
+
+@st.cache_resource
+def get_embedding_model():
+    """Load dense SentenceTransformer embedding model once per process."""
+    from sentence_transformers import SentenceTransformer
+    return SentenceTransformer("all-MiniLM-L6-v2")
+
+
+@st.cache_resource
+def get_reranker_model():
+    """Load CrossEncoder reranker model once per process on demand."""
+    from sentence_transformers import CrossEncoder
+    return CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+
+@st.cache_resource
+def get_retriever(strategy: str) -> HybridRetriever:
+    """Create and cache HybridRetriever once per chunking strategy."""
+    retriever = HybridRetriever(strategy=strategy)
+    retriever._embedding_model = get_embedding_model()
+    # CrossEncoder is lazy-loaded only when a reranked method is actually invoked
+    return retriever
+
 
 # ── Title Header ──────────────────────────────────────────────────────────────
 st.title("📖 HY.N.RE.E — Hybrid Narrative Retrieval Engine")
 st.markdown(
     "A research-grade hybrid retrieval engine evaluated across *Pride and Prejudice*, *Jane Eyre*, and *Little Women*. "
-    "Supports live narrative passage search, full ablation metrics, and custom novel upload (.txt, .pdf, .docx)."
+    "Features live narrative passage search, 4-way side-by-side method comparison, and ablation benchmark metrics."
 )
 
 # ── System Configuration Mapping ──────────────────────────────────────────────
@@ -51,121 +62,35 @@ SYSTEM_CONFIGS = {
 }
 
 BASE_NOVEL_OPTIONS = ["All Novels", "Pride and Prejudice", "Jane Eyre", "Little Women"]
-all_novel_options = BASE_NOVEL_OPTIONS + list(st.session_state["custom_novels"].keys())
 
 # ── Sidebar Controls ──────────────────────────────────────────────────────────
 st.sidebar.header("⚙️ Retrieval Settings")
 
 selected_system = st.sidebar.selectbox("Retrieval System Config", list(SYSTEM_CONFIGS.keys()), index=3)
-selected_novel = st.sidebar.selectbox("Novel Filter", all_novel_options, index=0)
+selected_novel = st.sidebar.selectbox("Novel Filter", BASE_NOVEL_OPTIONS, index=0)
 top_k = st.sidebar.slider("Top-K Results", min_value=1, max_value=10, value=5)
 expand_neighbors_toggle = st.sidebar.checkbox("Expand Neighbor Chunks (Evidence Window)", value=False)
 
 st.sidebar.markdown("---")
 
-# ── Custom Novel Upload Sidebar Section ───────────────────────────────────────
+# ── Notice for Custom Novel Upload ────────────────────────────────────────────
 st.sidebar.header("📚 Upload Custom Novel")
-st.sidebar.info("ℹ️ **Note:** Uploaded custom novels and their indices are maintained in-session only and will be cleared when the application restarts.")
-
-uploaded_file = st.sidebar.file_uploader(
-    "Upload a novel file (.txt, .pdf, .docx)",
-    type=["txt", "pdf", "docx"],
-    help="Upload a book or long document up to 10MB."
+st.sidebar.info(
+    "ℹ️ **Notice:** Custom novel upload and live contextual enrichment are disabled in the public demo "
+    "to preserve container memory and eliminate external API key requirements. "
+    "The full benchmark corpus (*Pride and Prejudice*, *Jane Eyre*, *Little Women*) is pre-indexed and ready for search."
 )
-
-enable_enrichment = st.sidebar.checkbox(
-    "Enable Contextual Enrichment (LLM preambles)",
-    value=False,
-    help="Prepend narrative preambles to chunks before embedding. Uses cached preambles or rule-based synthesis if API key is unconfigured."
-)
-
-if uploaded_file is not None:
-    # 10MB size limit check
-    if uploaded_file.size > 10 * 1024 * 1024:
-        st.sidebar.error("File size exceeds 10MB limit.")
-    else:
-        custom_novel_title = Path(uploaded_file.name).stem.replace("_", " ").title()
-        
-        if st.sidebar.button(f"Index '{custom_novel_title}'", type="primary"):
-            with st.spinner(f"Extracting and indexing '{custom_novel_title}'..."):
-                file_bytes = uploaded_file.read()
-                try:
-                    text = parse_file(uploaded_file.name, file_bytes)
-                except Exception as e:
-                    st.sidebar.error(f"Failed to parse file: {e}")
-                    text = ""
-
-                words = text.split()
-                if len(words) < 500:
-                    st.sidebar.warning(f"Text is too short ({len(words)} words). Minimum length is 500 words.")
-                else:
-                    if len(words) > 50000 and enable_enrichment:
-                        st.sidebar.warning(f"Large text ({len(words):,} words). Contextual enrichment may take time or fall back to rule-based preambles if LLM limits hit.")
-                    
-                    # 1. Chunk document using scene strategy
-                    progress_bar = st.progress(0.2, text="Chunking novel into scene blocks...")
-                    scene_chunks = chunk(text, strategy="scene", novel=custom_novel_title)
-
-                    # 2. Contextual enrichment if opted-in
-                    if enable_enrichment:
-                        progress_bar.progress(0.5, text="Enriching chunks with narrative preambles...")
-                        contextual_chunks = enrich_chunks(copy.deepcopy(scene_chunks), custom_novel_title)
-                    else:
-                        contextual_chunks = scene_chunks
-
-                    # 3. Build dense vector embeddings & Qdrant collection for custom novel
-                    progress_bar.progress(0.7, text="Building dense embeddings and Qdrant index...")
-                    embed_model = SentenceTransformer("all-MiniLM-L6-v2")
-                    store = QdrantVectorStore()
-                    custom_coll = f"hynree_custom_{custom_novel_title.replace(' ', '_').lower()}"
-                    
-                    if store.collection_exists(custom_coll):
-                        store.delete_collection(custom_coll)
-                    
-                    store.create_collection(custom_coll, vector_size=384, distance="Cosine")
-                    
-                    embed_texts = [c.get("contextual_text") or c["text"] for c in contextual_chunks]
-                    embeddings = embed_model.encode(embed_texts, show_progress_bar=False, normalize_embeddings=True)
-                    
-                    points = []
-                    for j, (chunk_obj, emb) in enumerate(zip(contextual_chunks, embeddings)):
-                        points.append({
-                            "id": j,
-                            "vector": emb.tolist(),
-                            "payload": {
-                                "chunk_id": chunk_obj["id"],
-                                "novel": custom_novel_title,
-                                "strategy": "contextual" if enable_enrichment else "scene",
-                                "chapter": chunk_obj.get("chapter", ""),
-                                "text": chunk_obj["text"],
-                                "contextual_text": chunk_obj.get("contextual_text", ""),
-                                "char_start": chunk_obj.get("char_start", -1),
-                                "char_end": chunk_obj.get("char_end", -1),
-                            },
-                        })
-                    store.upsert(collection_name=custom_coll, points=points)
-
-                    # 4. Build BM25 index for custom novel
-                    progress_bar.progress(0.9, text="Building lexical BM25 index...")
-                    tokenized = [c["text"].lower().split() for c in contextual_chunks]
-                    bm25_obj = BM25Okapi(tokenized)
-
-                    # Save in session state
-                    st.session_state["custom_novels"][custom_novel_title] = {
-                        "scene": scene_chunks,
-                        "contextual": contextual_chunks,
-                    }
-                    st.session_state["custom_bm25"][custom_novel_title] = bm25_obj
-
-                    progress_bar.progress(1.0, text="Indexing complete!")
-                    st.sidebar.success(f"Successfully indexed '{custom_novel_title}' ({len(contextual_chunks)} chunks)!")
-                    st.rerun()
 
 st.sidebar.markdown("---")
 st.sidebar.caption("HY.N.RE.E Retrieval Pipeline | Powered by Qdrant, BM25 & MS-MARCO Reranker")
 
 # ── Main Tabs ─────────────────────────────────────────────────────────────────
-tab_search, tab_ablation, tab_about = st.tabs(["🔍 Live Search", "📊 Ablation Benchmark", "ℹ️ About & Methodology"])
+tab_search, tab_compare, tab_ablation, tab_about = st.tabs([
+    "🔍 Live Search",
+    "⚖️ Side-by-Side Comparison",
+    "📊 Ablation Benchmark",
+    "ℹ️ About & Methodology"
+])
 
 # ── Tab 1: Live Search ────────────────────────────────────────────────────────
 with tab_search:
@@ -177,47 +102,27 @@ with tab_search:
     if st.button("Search Passages", type="primary") or query:
         cfg = SYSTEM_CONFIGS[selected_system]
         
-        # Check if searching a custom in-session uploaded novel
-        if selected_novel in st.session_state["custom_novels"]:
-            with st.spinner(f"Searching custom novel '{selected_novel}'..."):
-                custom_chunks = st.session_state["custom_novels"][selected_novel]["contextual" if cfg["strategy"] == "contextual" else "scene"]
-                bm25_obj = st.session_state["custom_bm25"][selected_novel]
-                
-                # Search BM25 or Dense over custom novel
-                query_tokens = query.lower().split()
-                bm25_scores = bm25_obj.get_scores(query_tokens)
-                top_indices = sorted(range(len(bm25_scores)), key=lambda i: bm25_scores[i], reverse=True)[:top_k]
-                
-                filtered_results = []
-                for rank, idx in enumerate(top_indices, start=1):
-                    c = custom_chunks[idx]
-                    filtered_results.append({
-                        "rank": rank,
-                        "chunk_id": c["id"],
-                        "novel": c["novel"],
-                        "chapter": c.get("chapter", ""),
-                        "score": float(bm25_scores[idx]),
-                        "text": c["text"],
-                        "retrieval_method": "custom_bm25",
-                    })
-        else:
-            with st.spinner(f"Running {selected_system} search..."):
-                retriever = HybridRetriever(strategy=cfg["strategy"])
-                raw_results = retriever.retrieve(
-                    query=query,
-                    method=cfg["method"],
-                    top_k=top_k * 3 if selected_novel != "All Novels" else top_k,
-                    expand_neighbors=expand_neighbors_toggle,
-                )
-                
-                # Filter by novel if selected
-                filtered_results = []
-                for r in raw_results:
-                    target_item = r["target"] if expand_neighbors_toggle else r
-                    if selected_novel == "All Novels" or target_item.get("novel") == selected_novel:
-                        filtered_results.append(r)
-                    if len(filtered_results) >= top_k:
-                        break
+        with st.spinner(f"Running {selected_system} search..."):
+            retriever = get_retriever(cfg["strategy"])
+            # Lazy-load cross-encoder only when reranked mode is selected
+            if "rerank" in cfg["method"] and retriever._reranker is None:
+                retriever._reranker = get_reranker_model()
+
+            raw_results = retriever.retrieve(
+                query=query,
+                method=cfg["method"],
+                top_k=top_k * 3 if selected_novel != "All Novels" else top_k,
+                expand_neighbors=expand_neighbors_toggle,
+            )
+            
+            # Filter by novel if selected
+            filtered_results = []
+            for r in raw_results:
+                target_item = r["target"] if expand_neighbors_toggle else r
+                if selected_novel == "All Novels" or target_item.get("novel") == selected_novel:
+                    filtered_results.append(r)
+                if len(filtered_results) >= top_k:
+                    break
 
         st.success(f"Found {len(filtered_results)} passages using **{selected_system}**")
         st.markdown("---")
@@ -259,9 +164,71 @@ with tab_search:
                 st.markdown(f"> {r['text']}")
                 st.markdown("---")
 
-# ── Tab 2: Ablation Benchmark ─────────────────────────────────────────────────
+# ── Tab 2: Side-by-Side Comparison ───────────────────────────────────────────
+with tab_compare:
+    st.subheader("⚖️ Side-by-Side Retrieval Comparison")
+    st.markdown(
+        "Run a single query across **BM25**, **Dense**, **Hybrid (RRF)**, and **Hybrid + Rerank** "
+        "simultaneously to inspect how fusion and re-ranking alter evidence ranks."
+    )
+    
+    compare_default_query = "What does Elizabeth Bennet think of Mr. Darcy at the Netherfield ball?"
+    compare_query = st.text_input("Enter comparison query:", value=compare_default_query, key="compare_query_input")
+    
+    col_novel, col_top = st.columns([2, 1])
+    with col_novel:
+        compare_novel = st.selectbox("Filter Novel", BASE_NOVEL_OPTIONS, index=0, key="compare_novel_filter")
+    with col_top:
+        compare_top_k = st.slider("Passages per Column", min_value=1, max_value=10, value=5, key="compare_top_k_slider")
+        
+    if st.button("Compare All 4 Methods", type="primary", key="btn_run_compare"):
+        compare_methods = [
+            ("BM25 only", "bm25", "Exact keyword matching via BM25Okapi"),
+            ("Dense only", "dense", "MiniLM dense semantic vector search"),
+            ("Hybrid (RRF)", "hybrid", "Reciprocal Rank Fusion (k=60)"),
+            ("Hybrid + Rerank", "hybrid_reranked", "RRF candidates re-scored with MS-MARCO"),
+        ]
+        
+        retriever_scene = get_retriever("scene")
+        # Ensure reranker is loaded for hybrid_reranked column
+        if retriever_scene._reranker is None:
+            retriever_scene._reranker = get_reranker_model()
+
+        results_by_method = {}
+        with st.spinner("Executing retrieval across all 4 methods in parallel..."):
+            for title, method_key, desc in compare_methods:
+                raw = retriever_scene.retrieve(
+                    query=compare_query,
+                    method=method_key,
+                    top_k=compare_top_k * 3 if compare_novel != "All Novels" else compare_top_k,
+                    expand_neighbors=False,
+                )
+                filtered = []
+                for r in raw:
+                    if compare_novel == "All Novels" or r.get("novel") == compare_novel:
+                        filtered.append(r)
+                    if len(filtered) >= compare_top_k:
+                        break
+                results_by_method[method_key] = filtered
+
+        cols = st.columns(4)
+        for i, (title, method_key, desc) in enumerate(compare_methods):
+            with cols[i]:
+                st.markdown(f"### {title}")
+                st.caption(desc)
+                res_list = results_by_method[method_key]
+                if not res_list:
+                    st.info("No matching passages found.")
+                for idx, r in enumerate(res_list, start=1):
+                    with st.expander(f"#{idx} {r['novel']} ({r.get('chapter', '')})", expanded=(idx <= 2)):
+                        st.caption(f"Score: `{r['score']:.4f}` | Chunk: `{r['chunk_id']}`")
+                        st.markdown(f"> {r['text']}")
+                st.markdown("---")
+
+# ── Tab 3: Ablation Benchmark ─────────────────────────────────────────────────
 with tab_ablation:
-    st.subheader("Precomputed 5-System Ablation Results (49 Queries)")
+    st.subheader("📊 Precomputed 5-System Ablation Results (49 Queries)")
+    st.warning("⚠️ **Preliminary:** 49 queries, keyword-built labels, corrections in progress")
     
     ablation_file = EVAL_DIR / "ablation_results.json"
     if ablation_file.exists():
@@ -280,7 +247,7 @@ with tab_ablation:
     else:
         st.warning("Ablation results file not found. Run `python src/evaluator.py` first.")
 
-# ── Tab 3: About & Methodology ────────────────────────────────────────────────
+# ── Tab 4: About & Methodology ────────────────────────────────────────────────
 with tab_about:
     st.subheader("About HY.N.RE.E")
     st.markdown(
@@ -429,8 +396,8 @@ First full ablation on the 492k-word corpus:
 | **BM25 only**                  |     0.2449 |     0.2389 |     0.2029 |
 | **Dense only**                 |     0.1633 |     0.2536 |     0.1739 |
 | **Hybrid (RRF)**               |     0.2347 |     0.2678 |     0.2144 |
-| **Hybrid + Rerank**            | **0.2449** | **0.3027** | **0.2447** |
-| **Contextual Hybrid + Rerank** |     0.2347 |     0.2929 |     0.2333 |
+| **Hybrid + Rerank**            |     0.2449 | **0.3027** | **0.2447** |
+| **Contextual Hybrid + Rerank** | **0.2551** |     0.2967 |     0.2319 |
 
 ### What this shows
 

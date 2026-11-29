@@ -54,9 +54,24 @@ class QdrantVectorStore(VectorStore):
 
     def __init__(self, path: Path | str = QDRANT_DIR):
         from qdrant_client import QdrantClient
+        import shutil
+        import tempfile
         global _global_qdrant_client
         if _global_qdrant_client is None:
-            _global_qdrant_client = QdrantClient(path=str(path))
+            try:
+                _global_qdrant_client = QdrantClient(path=str(path))
+            except Exception:
+                # If Qdrant fails on a read-only filesystem or lock conflict, copy to temp directory
+                temp_dir = Path(tempfile.mkdtemp(prefix="qdrant_storage_"))
+                src_path = Path(path)
+                if src_path.exists():
+                    shutil.copytree(
+                        str(src_path),
+                        str(temp_dir),
+                        ignore=shutil.ignore_patterns(".lock", "*.lock"),
+                        dirs_exist_ok=True,
+                    )
+                _global_qdrant_client = QdrantClient(path=str(temp_dir))
         self.client = _global_qdrant_client
 
     def collection_exists(self, collection_name: str) -> bool:
