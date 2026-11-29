@@ -133,17 +133,55 @@ class HybridRetriever:
 
     # ── BM25 retrieval ────────────────────────────────────────────────────────
 
-    def retrieve_bm25_only(self, query: str, top_k: int = DEFAULT_TOP_K) -> list[dict]:
-        """Tokenize query → BM25 → top-K."""
+    def retrieve_bm25_only(
+        self,
+        query: str,
+        top_k: int = DEFAULT_TOP_K,
+        allowed_chapters: list[int] | set[int] | None = None,
+    ) -> list[dict]:
+        """Tokenize query → BM25 → top-K.
+
+        Args:
+            query: Search query string.
+            top_k: Number of passages to return.
+            allowed_chapters: Optional collection of 1-based chapter numbers.
+                If None, unrestricted retrieval across the whole index.
+                If empty collection, returns zero results (never falls back to unrestricted).
+                If provided with values, only chunks matching these chapter numbers are returned.
+        """
         bm25, chunks = self._get_bm25()
+
+        # If explicitly passed an empty chapter list, return no results immediately
+        if allowed_chapters is not None and len(allowed_chapters) == 0:
+            return []
+
         tokenized_query = _tokenize(query)
         scores = bm25.get_scores(tokenized_query)
 
-        import numpy as np
-        top_indices = np.argsort(scores)[::-1][:top_k]
+        # Unrestricted retrieval (backward compatibility)
+        if allowed_chapters is None:
+            import numpy as np
+            top_indices = np.argsort(scores)[::-1][:top_k]
 
+            results = []
+            for rank, idx in enumerate(top_indices):
+                chunk = chunks[idx]
+                results.append(_make_result(rank + 1, float(scores[idx]), chunk, "bm25"))
+            return results
+
+        # Chapter-scoped retrieval
+        chapter_set = set(allowed_chapters)
+        matching_indices = [
+            idx for idx, c in enumerate(chunks)
+            if c.get("chapter_num") in chapter_set
+        ]
+
+        if not matching_indices:
+            return []
+
+        sorted_matching = sorted(matching_indices, key=lambda idx: scores[idx], reverse=True)[:top_k]
         results = []
-        for rank, idx in enumerate(top_indices):
+        for rank, idx in enumerate(sorted_matching):
             chunk = chunks[idx]
             results.append(_make_result(rank + 1, float(scores[idx]), chunk, "bm25"))
         return results
