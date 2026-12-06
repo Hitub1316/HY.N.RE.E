@@ -321,8 +321,18 @@ Test the system with one component switched on at a time. This shows what each p
 
 ## 4. System Architecture
 
-```
-Corpus -> scene chunking -> contextual preambles (optional) -> [dense retrieval | BM25] -> RRF fusion (k=60) -> cross-encoder rerank -> top passages
+```mermaid
+flowchart TD
+    A[Novel text<br/>3 books] --> B[Scene-aware chunking<br/>3,098 chunks]
+    B --> C[Contextual preambles<br/>optional, LLM-written]
+    B --> D[Dense retrieval<br/>MiniLM + Qdrant]
+    B --> E[BM25 retrieval<br/>keyword index]
+    C -.-> D
+    C -.-> E
+    D --> F[RRF fusion<br/>k = 60]
+    E --> F
+    F --> G[Cross-encoder<br/>re-ranking]
+    G --> H[Top-K evidence passages]
 ```
 
 ---
