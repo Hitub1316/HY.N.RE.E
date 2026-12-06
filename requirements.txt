@@ -6,3 +6,5 @@ rank-bm25==0.2.2
 pandas==3.0.5
 numpy==2.4.6
 streamlit==1.63.0
+
+python-dotenv==1.2.3
