@@ -48,7 +48,7 @@ def get_retriever(strategy: str) -> HybridRetriever:
 # ── Title Header ──────────────────────────────────────────────────────────────
 st.title("📖 HY.N.RE.E — Hybrid Narrative Retrieval Engine")
 st.markdown(
-    "A research-grade hybrid retrieval engine evaluated across *Pride and Prejudice*, *Jane Eyre*, and *Little Women*. "
+    "A hybrid retrieval prototype evaluated across *Pride and Prejudice*, *Jane Eyre*, and *Little Women*. "
     "Features live narrative passage search, 4-way side-by-side method comparison, and ablation benchmark metrics."
 )
 
@@ -264,7 +264,7 @@ The system does not just chat. It retrieves evidence. Then it measures how good 
 
 | Item                | Detail                                                                 |
 | ------------------- | ---------------------------------------------------------------------- |
-| **Type**            | Information-retrieval research project                                 |
+| **Type**            | Retrieval prototype                                                    |
 | **Corpus**          | Three public-domain novels from Project Gutenberg, about 492,000 words |
 | **Chunks**          | 3,098 scene-level chunks                                               |
 | **Test queries**    | 49 hand-built queries across 7 categories                              |
@@ -281,7 +281,7 @@ The system does not just chat. It retrieves evidence. Then it measures how good 
 * Dense (meaning-based) search misses exact names and phrases.
 * Keyword search misses paraphrased questions.
 
-**Our answer.** Combine both. Re-rank the results. Add context to each chunk. Then prove with numbers which setup wins.
+**Our answer.** Combine both. Re-rank the results. Add context to each chunk. Then measure which setup works best on our test queries.
 
 ---
 
@@ -312,7 +312,7 @@ The merging formula. Each chunk scores `1 / (k + rank)` in each list, with `k = 
 A model that reads the query and a chunk together and scores relevance. More accurate than embeddings. Also slower. So it only re-ranks the top fused candidates.
 
 **Contextual retrieval.**
-A chunk like "She refused and left the room" is ambiguous alone. An LLM writes a short preamble stating who, where, and what chapter. The preamble is attached before indexing. Anthropic reported this technique cut retrieval failures substantially.
+A chunk like "She refused and left the room" is ambiguous alone. An LLM writes a short preamble describing who, where, and what happens, which can occasionally be inaccurate. The preamble is attached before indexing. Anthropic reported this technique cut retrieval failures substantially.
 
 **Ablation.**
 Test the system with one component switched on at a time. This shows what each part contributes.
@@ -321,20 +321,8 @@ Test the system with one component switched on at a time. This shows what each p
 
 ## 4. System Architecture
 
-```mermaid
-flowchart TD
-    A[Novel text<br/>3 books] --> B[Scene-aware chunking<br/>3,098 chunks]
-    B --> C[Contextual enrichment<br/>LLM writes a preamble per chunk, cached]
-
-    C --> D[Dense retrieval<br/>Embeddings + Qdrant]
-    C --> E[BM25 retrieval<br/>Keyword index]
-
-    D --> F[RRF fusion<br/>k = 60]
-    E --> F
-
-    F --> G[Cross-encoder<br/>re-ranking]
-    G --> H[Top-K evidence passages]
-    H --> I[Evaluation harness<br/>Metrics]
+```
+Corpus -> scene chunking -> contextual preambles (optional) -> [dense retrieval | BM25] -> RRF fusion (k=60) -> cross-encoder rerank -> top passages
 ```
 
 ---
@@ -351,8 +339,7 @@ flowchart TD
 | **Cross-encoder re-ranker**         | MiniLM cross-encoder             | Done                       |
 | **Contextual enrichment**           | Gemini and Groq APIs, cached     | Done (rebuilt after fixes) |
 | **Evaluation harness**              | Custom metrics code, 49 queries  | Done                       |
-| **Final ablation rerun**            | Evaluator on rebuilt indices     | In progress                |
-| **README and methodology write-up** | Markdown                         | In progress                |
+| **Evaluation with corrected labels** | pooled human grading             | In progress                |
 
 ---
 
@@ -401,21 +388,19 @@ First full ablation on the 492k-word corpus:
 
 ### What this shows
 
-* **Hybrid + Rerank** gave the best MRR and NDCG. Fusion plus re-ranking beats either single method.
-* **BM25** won on exact-entity queries. **Dense** won on paraphrase-style queries. This supports using both.
-* **Dense alone** had the lowest Recall@5.
+* Hybrid + Rerank had the best MRR (0.3027) and NDCG@10 (0.2447) overall.
+* BM25 had the best Recall@5 on exact-entity queries (0.50), which supports keeping keyword search in the mix.
+* Contextual enrichment gave the highest overall Recall@5 (0.2551) but slightly lower MRR and NDCG than plain Hybrid + Rerank, and lower scores on exact-entity queries. Results are mixed.
 
 ---
 
-## 8. Problems Faced and How We Solved Them
+## 8. Limitations
 
-| Problem                         | Cause                                        | Fix                                                |
-| ------------------------------- | -------------------------------------------- | -------------------------------------------------- |
-| 82% of preambles were templates | API keys were not visible to the subprocess  | Set environment variables and regenerate preambles |
-| Gemini API returned 404         | `gemini-1.5-flash` was retired               | Switched to a current Gemini model                 |
-| Cache write errors              | Cache file saved on every thread completion  | Batched cache writes                               |
-| Qdrant lock conflict            | Stale lock from an interrupted run           | Cleared storage and rebuilt indices                |
-| Unreliable results table        | Report was posted before evaluator succeeded | Re-ran evaluation and verified raw JSON output     |
+* Test labels were built by keyword matching, which favors BM25, and corrected labels are in progress.
+* 49 queries in total, 7 per category, so per-category differences are directional only.
+* Contextual preambles are written by an LLM from a single passage and can contain wrong details.
+* Chapter labels for Little Women are incomplete because the chunker missed headings after chapter 10, which can affect the displayed chapter and neighbor-passage expansion for that book.
+* Hindi and Marathi are not supported yet.
 
 ---
 
