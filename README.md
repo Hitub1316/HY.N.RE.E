@@ -5,6 +5,14 @@ Evaluates retrieval strategies (BM25 lexical, Dense semantic, Hybrid RRF, Cross-
 Designed to be lifted directly into [Mithras](https://github.com/Hitub1316/HY.N.RE.E) as its core retrieval layer.
 
 ---
+A hybrid retrieval prototype for novels.
+
+## Live Demo
+
+**[https://hynree-hbmythts.streamlit.app/](https://hynree-hbmythts.streamlit.app/)**
+
+> Note: Free-tier Streamlit Community Cloud apps sleep after inactivity and can take about a minute to wake.
+---
 
 ## Corpus & Chunking
 
